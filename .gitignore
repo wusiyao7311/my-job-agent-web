@@ -1,0 +1,3 @@
+# Local-only artifacts -- not part of this project's source, and the
+# visual-check report embeds the local machine's file path.
+docs/architecture.visual-check.json
