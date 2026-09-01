@@ -4,6 +4,7 @@ import type {
   CoverLetterResponse,
   NavCounts,
   OutcomeResponse,
+  Profile,
   RankMethod,
   ResumeRulesText,
   SearchResponse,
@@ -31,7 +32,16 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
   return response.json() as Promise<T>;
 }
 
+export const listProfiles = () => request<Profile[]>("/api/profiles");
+
+export const createProfile = (name: string) =>
+  request<Profile>("/api/profiles", {
+    method: "POST",
+    body: JSON.stringify({ name }),
+  });
+
 export function search(
+  profileId: string,
   query: string,
   method: RankMethod,
   limit: number,
@@ -39,22 +49,24 @@ export function search(
 ): Promise<SearchResponse> {
   return request<SearchResponse>("/api/search", {
     method: "POST",
-    body: JSON.stringify({ query, method, limit, min_score: minScore }),
+    body: JSON.stringify({ profile_id: profileId, query, method, limit, min_score: minScore }),
   });
 }
 
 export function draftCoverLetter(
+  profileId: string,
   jobTitle: string,
   company: string,
   description: string,
 ): Promise<CoverLetterResponse> {
   return request<CoverLetterResponse>("/api/cover-letter", {
     method: "POST",
-    body: JSON.stringify({ job_title: jobTitle, company, description }),
+    body: JSON.stringify({ profile_id: profileId, job_title: jobTitle, company, description }),
   });
 }
 
 export function saveCoverLetter(
+  profileId: string,
   company: string,
   jobTitle: string,
   url: string,
@@ -62,12 +74,13 @@ export function saveCoverLetter(
 ): Promise<OutcomeResponse> {
   return request<OutcomeResponse>("/api/tracked/cover-letter", {
     method: "POST",
-    body: JSON.stringify({ company, job_title: jobTitle, url, letter }),
+    body: JSON.stringify({ profile_id: profileId, company, job_title: jobTitle, url, letter }),
   });
 }
 
 async function trackAction(
   path: string,
+  profileId: string,
   company: string,
   jobTitle: string,
   url: string,
@@ -75,22 +88,38 @@ async function trackAction(
 ) {
   const outcome = await request<OutcomeResponse>(path, {
     method: "POST",
-    body: JSON.stringify({ company, job_title: jobTitle, url, description }),
+    body: JSON.stringify({ profile_id: profileId, company, job_title: jobTitle, url, description }),
   });
   notifyNavCountsChanged();
   return outcome;
 }
 
-export const trackInterested = (company: string, jobTitle: string, url: string, description: string) =>
-  trackAction("/api/track", company, jobTitle, url, description);
+export const trackInterested = (
+  profileId: string,
+  company: string,
+  jobTitle: string,
+  url: string,
+  description: string,
+) => trackAction("/api/track", profileId, company, jobTitle, url, description);
 
-export const trackWaitlist = (company: string, jobTitle: string, url: string, description: string) =>
-  trackAction("/api/waitlist", company, jobTitle, url, description);
+export const trackWaitlist = (
+  profileId: string,
+  company: string,
+  jobTitle: string,
+  url: string,
+  description: string,
+) => trackAction("/api/waitlist", profileId, company, jobTitle, url, description);
 
-export const trackDismiss = (company: string, jobTitle: string, url: string, description: string) =>
-  trackAction("/api/dismiss", company, jobTitle, url, description);
+export const trackDismiss = (
+  profileId: string,
+  company: string,
+  jobTitle: string,
+  url: string,
+  description: string,
+) => trackAction("/api/dismiss", profileId, company, jobTitle, url, description);
 
 export async function updateStatus(
+  profileId: string,
   company: string,
   jobTitle: string,
   url: string,
@@ -98,27 +127,32 @@ export async function updateStatus(
 ): Promise<OutcomeResponse> {
   const outcome = await request<OutcomeResponse>("/api/tracked/update", {
     method: "POST",
-    body: JSON.stringify({ company, job_title: jobTitle, url, status }),
+    body: JSON.stringify({ profile_id: profileId, company, job_title: jobTitle, url, status }),
   });
   notifyNavCountsChanged();
   return outcome;
 }
 
-export const listTracked = () => request<Application[]>("/api/tracked");
-export const listWaitlisted = () => request<Application[]>("/api/waitlisted");
-export const listNotInterested = () => request<Application[]>("/api/not-interested");
-export const getNavCounts = () => request<NavCounts>("/api/nav-counts");
+export const listTracked = (profileId: string) =>
+  request<Application[]>(`/api/tracked?profile_id=${encodeURIComponent(profileId)}`);
+export const listWaitlisted = (profileId: string) =>
+  request<Application[]>(`/api/waitlisted?profile_id=${encodeURIComponent(profileId)}`);
+export const listNotInterested = (profileId: string) =>
+  request<Application[]>(`/api/not-interested?profile_id=${encodeURIComponent(profileId)}`);
+export const getNavCounts = (profileId: string) =>
+  request<NavCounts>(`/api/nav-counts?profile_id=${encodeURIComponent(profileId)}`);
 
-export const getSettings = () => request<ResumeRulesText>("/api/settings");
+export const getSettings = (profileId: string) =>
+  request<ResumeRulesText>(`/api/settings?profile_id=${encodeURIComponent(profileId)}`);
 
-export const saveResume = (text: string) =>
+export const saveResume = (profileId: string, text: string) =>
   request<OutcomeResponse>("/api/settings/resume", {
     method: "POST",
-    body: JSON.stringify({ text }),
+    body: JSON.stringify({ profile_id: profileId, text }),
   });
 
-export const saveRules = (text: string) =>
+export const saveRules = (profileId: string, text: string) =>
   request<OutcomeResponse>("/api/settings/rules", {
     method: "POST",
-    body: JSON.stringify({ text }),
+    body: JSON.stringify({ profile_id: profileId, text }),
   });

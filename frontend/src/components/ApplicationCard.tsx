@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { Application, ApplicationStatus } from "../types";
 import { draftCoverLetter, saveCoverLetter, updateStatus } from "../api/client";
+import { useProfile } from "../context/ProfileContext";
 
 const STATUS_OPTIONS: ApplicationStatus[] = [
   "interested",
@@ -46,6 +47,7 @@ function buildWordDocHtml(text: string): string {
 }
 
 export function ApplicationCard({ app, onUpdated, showCoverLetter = false }: Props) {
+  const { activeProfileId } = useProfile();
   const [status, setStatus] = useState<ApplicationStatus>(app.status);
   const [pending, setPending] = useState(false);
   // Hydrated from the tracked entry so a previously-drafted letter shows
@@ -55,9 +57,10 @@ export function ApplicationCard({ app, onUpdated, showCoverLetter = false }: Pro
   const [letterExpanded, setLetterExpanded] = useState(true);
 
   async function handleUpdate() {
+    if (!activeProfileId) return;
     setPending(true);
     try {
-      const outcome = await updateStatus(app.company, app.job_title, app.url, status);
+      const outcome = await updateStatus(activeProfileId, app.company, app.job_title, app.url, status);
       onUpdated(outcome.message);
     } catch (error) {
       onUpdated(error instanceof Error ? error.message : "Something went wrong.");
@@ -67,16 +70,17 @@ export function ApplicationCard({ app, onUpdated, showCoverLetter = false }: Pro
   }
 
   async function handleDraftLetter() {
+    if (!activeProfileId) return;
     setDraftingLetter(true);
     try {
-      const response = await draftCoverLetter(app.job_title, app.company, app.description);
+      const response = await draftCoverLetter(activeProfileId, app.job_title, app.company, app.description);
       if (response.error) {
         onUpdated(response.error);
       } else {
         setLetter(response.letter);
         setLetterExpanded(true);
         try {
-          await saveCoverLetter(app.company, app.job_title, app.url, response.letter);
+          await saveCoverLetter(activeProfileId, app.company, app.job_title, app.url, response.letter);
         } catch {
           onUpdated("Drafted, but couldn't save it -- it'll be gone if you leave this page.");
         }

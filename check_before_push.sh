@@ -29,12 +29,15 @@ done <<< "$SECRETS"
 
 echo
 echo "=== 3. Personal info ==="
-# Pulled dynamically from resume.txt (email/phone patterns), tracked
-# applications (job data), and your OS username/home path -- not
-# hardcoded, so this stays useful even as the data changes.
+# Pulled dynamically from every profile's resume.txt (email/phone
+# patterns), plus your OS username/home path -- not hardcoded, so this
+# stays useful as profiles are added/removed and their data changes.
 PERSONAL=$(
-  { grep -oE '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' backend/resume.txt 2>/dev/null
-    grep -oE '\+?[0-9][0-9 .-]{7,}[0-9]' backend/resume.txt 2>/dev/null
+  { for resume in backend/profiles/*/resume.txt; do
+      [ -f "$resume" ] || continue
+      grep -oE '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' "$resume" 2>/dev/null
+      grep -oE '\+?[0-9][0-9 .-]{7,}[0-9]' "$resume" 2>/dev/null
+    done
     echo "$(whoami)"
     echo "/Users/$(whoami)"; } | sort -u
 )

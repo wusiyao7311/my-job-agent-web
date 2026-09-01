@@ -1,6 +1,11 @@
 // Mirrors the Pydantic models in backend/main.py -- kept in sync by hand
 // since this is a small project without a schema-generation step.
 
+export interface Profile {
+  id: string;
+  name: string;
+}
+
 export type RankMethod = "rules" | "llm";
 
 export interface JobResult {

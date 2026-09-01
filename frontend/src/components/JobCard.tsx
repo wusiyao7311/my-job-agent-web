@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { JobResult } from "../types";
 import { trackDismiss, trackInterested, trackWaitlist } from "../api/client";
+import { useProfile } from "../context/ProfileContext";
 
 interface Props {
   job: JobResult;
@@ -8,15 +9,18 @@ interface Props {
 }
 
 export function JobCard({ job, onActioned }: Props) {
+  const { activeProfileId } = useProfile();
   const [pending, setPending] = useState(false);
   const [gone, setGone] = useState(false);
 
   async function handle(
-    action: (c: string, t: string, u: string, d: string) => Promise<{ message: string }>,
+    action: (p: string, c: string, t: string, u: string, d: string) => Promise<{ message: string }>,
   ) {
+    if (!activeProfileId) return;
     setPending(true);
     try {
       const outcome = await action(
+        activeProfileId,
         job.company ?? "",
         job.position ?? "",
         job.url ?? "",

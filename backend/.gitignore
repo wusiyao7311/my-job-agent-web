@@ -5,3 +5,5 @@ __pycache__/
 tracked_applications.json
 resume.txt
 rules.txt
+profiles.json
+profiles/

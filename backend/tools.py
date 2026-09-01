@@ -8,21 +8,34 @@
 import json
 import os
 import re
+import socket
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from itertools import zip_longest
 from pathlib import Path
 
 import requests
+import urllib3.util.connection as urllib3_connection
 from dotenv import load_dotenv
 from openai import OpenAI
 
 load_dotenv()
 
+# On networks where DNS returns IPv6 addresses but IPv6 isn't actually
+# routable (common on some Wi-Fi/VPN setups), urllib3 tries each dead
+# IPv6 address in turn -- burning a full connect timeout on each -- before
+# falling back to the IPv4 address that actually works. Measured this
+# costing 30-45s per job source (each with its own timeout=10 call,
+# multiplied by 3+ unreachable IPv6 candidates) on a network where curl,
+# which races connections instead of trying them serially, was
+# unaffected. Preferring IPv4 outright sidesteps the whole failure mode.
+urllib3_connection.allowed_gai_family = lambda: socket.AF_INET
 
-APPLICATIONS_FILE = Path(__file__).with_name("tracked_applications.json")
-RESUME_FILE = Path(__file__).with_name("resume.txt")
-RULES_FILE = Path(__file__).with_name("rules.txt")
+
+BASE_DIR = Path(__file__).parent
+PROFILES_DIR = BASE_DIR / "profiles"
+PROFILES_FILE = BASE_DIR / "profiles.json"
+DEFAULT_PROFILE_ID = "default"
 REMOTEOK_API_URL = "https://remoteok.com/api"
 ARBEITNOW_API_URL = "https://www.arbeitnow.com/api/job-board-api"
 ARBEITNOW_MAX_PAGES = 5  # Java-type roles are sparse; page a few deep before giving up.
@@ -34,41 +47,153 @@ STARTUPJOBS_FEED_URL = "https://startup.jobs/feeds/jobs?role=engineering"  # no 
 DEFAULT_MIN_SCORE = 50   # below this, a "match" isn't worth presenting as one.
 
 
-def _load_rules() -> list:
-    """Read one-rule-per-line from rules.txt, skipping blanks and # comments."""
-    if not RULES_FILE.exists():
+def _profile_dir(profile_id: str) -> Path:
+    return PROFILES_DIR / profile_id
+
+
+def _resume_file(profile_id: str) -> Path:
+    return _profile_dir(profile_id) / "resume.txt"
+
+
+def _rules_file(profile_id: str) -> Path:
+    return _profile_dir(profile_id) / "rules.txt"
+
+
+def _applications_file(profile_id: str) -> Path:
+    return _profile_dir(profile_id) / "tracked_applications.json"
+
+
+def _load_profiles_raw() -> list:
+    if not PROFILES_FILE.exists():
+        return []
+    with PROFILES_FILE.open("r", encoding="utf-8") as file:
+        return json.load(file)
+
+
+def _save_profiles(profiles: list) -> None:
+    with PROFILES_FILE.open("w", encoding="utf-8") as file:
+        json.dump(profiles, file, indent=2)
+        file.write("\n")
+
+
+def _migrate_legacy_files_to_default_profile() -> None:
+    """
+    This project used to keep one implicit user's resume.txt / rules.txt /
+    tracked_applications.json directly in backend/. The first time
+    profiles.json doesn't exist yet, move whatever's there into a
+    "default" profile instead of orphaning or losing it. Runs once, at
+    import time, so every profile-aware function below can assume
+    profiles.json already exists.
+    """
+    if PROFILES_FILE.exists():
+        return
+
+    legacy_resume = BASE_DIR / "resume.txt"
+    legacy_rules = BASE_DIR / "rules.txt"
+    legacy_applications = BASE_DIR / "tracked_applications.json"
+
+    _profile_dir(DEFAULT_PROFILE_ID).mkdir(parents=True, exist_ok=True)
+    if legacy_resume.exists():
+        legacy_resume.rename(_resume_file(DEFAULT_PROFILE_ID))
+    if legacy_rules.exists():
+        legacy_rules.rename(_rules_file(DEFAULT_PROFILE_ID))
+    if legacy_applications.exists():
+        legacy_applications.rename(_applications_file(DEFAULT_PROFILE_ID))
+
+    name = "My Profile"
+    resume_path = _resume_file(DEFAULT_PROFILE_ID)
+    if resume_path.exists():
+        lines = resume_path.read_text(encoding="utf-8").splitlines()
+        if lines and lines[0].strip():
+            name = lines[0].strip().title()
+
+    _save_profiles([{"id": DEFAULT_PROFILE_ID, "name": name}])
+
+
+def _slugify(name: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", name.strip().lower()).strip("-")
+    return slug or "profile"
+
+
+def list_profiles() -> list:
+    """[{"id": ..., "name": ...}, ...], in the order they were created."""
+    return _load_profiles_raw()
+
+
+def create_profile(name: str) -> dict:
+    """
+    Add a new profile -- its own resume, rules, and tracked-jobs list, all
+    starting empty -- and return its {"id", "name"} record. The id is a
+    slug derived from the name, de-duplicated with a numeric suffix if
+    another profile already generated the same one, so two people with
+    the same first name don't collide.
+    """
+    name = name.strip()
+    if not name:
+        raise ValueError("Profile name cannot be empty.")
+
+    profiles = _load_profiles_raw()
+    existing_ids = {profile["id"] for profile in profiles}
+    base_slug = _slugify(name)
+    slug = base_slug
+    suffix = 2
+    while slug in existing_ids:
+        slug = f"{base_slug}-{suffix}"
+        suffix += 1
+
+    _profile_dir(slug).mkdir(parents=True, exist_ok=True)
+    _resume_file(slug).write_text("", encoding="utf-8")
+    _rules_file(slug).write_text("", encoding="utf-8")
+    _applications_file(slug).write_text("[]\n", encoding="utf-8")
+
+    profile = {"id": slug, "name": name}
+    profiles.append(profile)
+    _save_profiles(profiles)
+    return profile
+
+
+_migrate_legacy_files_to_default_profile()
+
+
+def _load_rules(profile_id: str) -> list:
+    """Read one-rule-per-line from this profile's rules.txt, skipping blanks and # comments."""
+    rules_file = _rules_file(profile_id)
+    if not rules_file.exists():
         return []
     rules = []
-    for line in RULES_FILE.read_text(encoding="utf-8").splitlines():
+    for line in rules_file.read_text(encoding="utf-8").splitlines():
         line = line.strip()
         if line and not line.startswith("#"):
             rules.append(line)
     return rules
 
 
-def read_resume_text() -> str:
-    """Raw resume.txt content, for display/editing -- empty string if missing."""
-    return RESUME_FILE.read_text(encoding="utf-8") if RESUME_FILE.exists() else ""
+def read_resume_text(profile_id: str = DEFAULT_PROFILE_ID) -> str:
+    """Raw resume.txt content for this profile, for display/editing -- empty string if missing."""
+    resume_file = _resume_file(profile_id)
+    return resume_file.read_text(encoding="utf-8") if resume_file.exists() else ""
 
 
-def write_resume_text(text: str) -> None:
-    RESUME_FILE.write_text(text, encoding="utf-8")
+def write_resume_text(profile_id: str = DEFAULT_PROFILE_ID, text: str = "") -> None:
+    _resume_file(profile_id).write_text(text, encoding="utf-8")
 
 
-def read_rules_text() -> str:
-    """Raw rules.txt content including comments, for display/editing -- empty string if missing."""
-    return RULES_FILE.read_text(encoding="utf-8") if RULES_FILE.exists() else ""
+def read_rules_text(profile_id: str = DEFAULT_PROFILE_ID) -> str:
+    """Raw rules.txt content for this profile including comments -- empty string if missing."""
+    rules_file = _rules_file(profile_id)
+    return rules_file.read_text(encoding="utf-8") if rules_file.exists() else ""
 
 
-def write_rules_text(text: str) -> None:
-    RULES_FILE.write_text(text, encoding="utf-8")
+def write_rules_text(profile_id: str = DEFAULT_PROFILE_ID, text: str = "") -> None:
+    _rules_file(profile_id).write_text(text, encoding="utf-8")
 
 
-def _load_applications():
-    if not APPLICATIONS_FILE.exists():
+def _load_applications(profile_id: str):
+    applications_file = _applications_file(profile_id)
+    if not applications_file.exists():
         return []
 
-    with APPLICATIONS_FILE.open("r", encoding="utf-8") as file:
+    with applications_file.open("r", encoding="utf-8") as file:
         applications = json.load(file)
 
     if not isinstance(applications, list) or not all(
@@ -78,8 +203,8 @@ def _load_applications():
     return applications
 
 
-def _save_applications(applications):
-    with APPLICATIONS_FILE.open("w", encoding="utf-8") as file:
+def _save_applications(profile_id: str, applications):
+    with _applications_file(profile_id).open("w", encoding="utf-8") as file:
         json.dump(applications, file, indent=2)
         file.write("\n")
 
@@ -117,10 +242,12 @@ def track_application(
     notes: str = "",
     url: str = "",
     description: str = "",
+    profile_id: str = DEFAULT_PROFILE_ID,
 ):
     """
-    Add, list, or update entries in the local job-application tracker
-    (stored in tracked_applications.json, created on first use).
+    Add, list, or update entries in one profile's local job-application
+    tracker (stored in profiles/<profile_id>/tracked_applications.json,
+    created on first use).
 
     action is one of "add", "list", "update":
       - "add": append a new entry {company, job_title, status, notes, url,
@@ -148,7 +275,7 @@ def track_application(
         if action not in {"add", "list", "update"}:
             return "Error: action must be one of add, list, or update."
 
-        applications = _load_applications()
+        applications = _load_applications(profile_id)
 
         if action == "list":
             if not applications:
@@ -188,7 +315,7 @@ def track_application(
                     "date_added": datetime.now(timezone.utc).isoformat(),
                 }
             )
-            _save_applications(applications)
+            _save_applications(profile_id, applications)
             return f"Added application: {company} - {job_title} ({status})."
 
         if matching_application is None:
@@ -196,7 +323,7 @@ def track_application(
 
         previous_status = matching_application.get("status", "")
         matching_application["status"] = status
-        _save_applications(applications)
+        _save_applications(profile_id, applications)
         return (
             f"Updated application: {company} - {job_title} "
             f"({previous_status} -> {status})."
@@ -205,7 +332,9 @@ def track_application(
         return f"Error: could not manage applications ({error})."
 
 
-def save_cover_letter(company: str, job_title: str, url: str, letter: str) -> str:
+def save_cover_letter(
+    company: str, job_title: str, url: str, letter: str, profile_id: str = DEFAULT_PROFILE_ID
+) -> str:
     """
     Persist a drafted cover letter onto its tracked application entry, so
     it's still there next time the tracker is loaded instead of only
@@ -214,13 +343,13 @@ def save_cover_letter(company: str, job_title: str, url: str, letter: str) -> st
     there's nowhere to attach the letter to.
     """
     try:
-        applications = _load_applications()
+        applications = _load_applications(profile_id)
         matching_application = _find_application(applications, company, job_title, url)
         if matching_application is None:
             return f"Error: no application found for {company} - {job_title}."
 
         matching_application["cover_letter"] = letter
-        _save_applications(applications)
+        _save_applications(profile_id, applications)
         return "Saved."
     except Exception as error:
         return f"Error: could not save cover letter ({error})."
@@ -600,7 +729,7 @@ def search_jobs(query: str, limit: int = 5):
     return "\n".join(lines)
 
 
-def _rank_jobs_rules_data(query: str, limit: int, min_score: int) -> dict:
+def _rank_jobs_rules_data(profile_id: str, query: str, limit: int, min_score: int) -> dict:
     """
     Core logic for rank_jobs_rules, returning structured data instead of
     a formatted string -- used by the string-formatting tool below, and
@@ -611,7 +740,7 @@ def _rank_jobs_rules_data(query: str, limit: int, min_score: int) -> dict:
       {"rules_count": int, "best_score": int, "qualified": [job, ...]}
     where each job is {score, position, company, source, url, matched, missing}.
     """
-    rules = _load_rules()
+    rules = _load_rules(profile_id)
     if not rules:
         return {
             "error": (
@@ -659,7 +788,9 @@ def _rank_jobs_rules_data(query: str, limit: int, min_score: int) -> dict:
     }
 
 
-def rank_jobs_rules(query: str, limit: int = 5, min_score: int = DEFAULT_MIN_SCORE):
+def rank_jobs_rules(
+    query: str, limit: int = 5, min_score: int = DEFAULT_MIN_SCORE, profile_id: str = DEFAULT_PROFILE_ID
+):
     """
     Search for jobs matching `query`, then rank them by how many
     conditions in rules.txt each posting satisfies -- a deterministic
@@ -670,7 +801,7 @@ def rank_jobs_rules(query: str, limit: int = 5, min_score: int = DEFAULT_MIN_SCO
     posting is excluded entirely, not shown as "the best we found."
     Ties keep their original (search-relevance) order.
     """
-    result = _rank_jobs_rules_data(query, limit, min_score)
+    result = _rank_jobs_rules_data(profile_id, query, limit, min_score)
     if "error" in result:
         return result["error"]
 
@@ -732,7 +863,7 @@ def _trim_description_for_llm(description: str, max_chars: int = 800) -> str:
     return text
 
 
-def _rank_jobs_llm_data(query: str, limit: int, min_score: int) -> dict:
+def _rank_jobs_llm_data(profile_id: str, query: str, limit: int, min_score: int) -> dict:
     """
     Core logic for rank_jobs_llm, returning structured data instead of a
     formatted string -- used by the string-formatting tool below, and
@@ -743,10 +874,11 @@ def _rank_jobs_llm_data(query: str, limit: int, min_score: int) -> dict:
       {"best_score": int, "qualified": [job, ...]}
     where each job is {score, position, company, source, url, matched, gaps}.
     """
-    if not RESUME_FILE.exists():
+    resume_file = _resume_file(profile_id)
+    if not resume_file.exists():
         return {"error": "Error: resume.txt not found. Paste your resume text into it first."}
 
-    resume_text = RESUME_FILE.read_text(encoding="utf-8").strip()
+    resume_text = resume_file.read_text(encoding="utf-8").strip()
     if not resume_text:
         return {"error": "Error: resume.txt is empty. Paste your resume text into it first."}
 
@@ -828,7 +960,9 @@ def _rank_jobs_llm_data(query: str, limit: int, min_score: int) -> dict:
     }
 
 
-def rank_jobs_llm(query: str, limit: int = 5, min_score: int = DEFAULT_MIN_SCORE):
+def rank_jobs_llm(
+    query: str, limit: int = 5, min_score: int = DEFAULT_MIN_SCORE, profile_id: str = DEFAULT_PROFILE_ID
+):
     """
     Search for jobs matching `query`, then ask the configured LLM (see
     _get_llm_client -- provider/model come from env vars, not a hardcoded
@@ -846,7 +980,7 @@ def rank_jobs_llm(query: str, limit: int = 5, min_score: int = DEFAULT_MIN_SCORE
     for handling nuance rank_jobs_rules can't (e.g. "5 years Java"
     satisfying a "3+ years backend" requirement).
     """
-    result = _rank_jobs_llm_data(query, limit, min_score)
+    result = _rank_jobs_llm_data(profile_id, query, limit, min_score)
     if "error" in result:
         return result["error"]
 
@@ -869,10 +1003,12 @@ def rank_jobs_llm(query: str, limit: int = 5, min_score: int = DEFAULT_MIN_SCORE
     return "\n".join(lines)
 
 
-def draft_cover_letter(job_title: str, company: str, description: str) -> str:
+def draft_cover_letter(
+    job_title: str, company: str, description: str, profile_id: str = DEFAULT_PROFILE_ID
+) -> str:
     """
     Draft a short, tailored cover letter for one specific job posting,
-    using resume.txt as the candidate's background.
+    using this profile's resume.txt as the candidate's background.
 
     This tool only drafts text -- it never sends, submits, or applies to
     anything. The output is meant to be reviewed and edited by the human
@@ -881,10 +1017,11 @@ def draft_cover_letter(job_title: str, company: str, description: str) -> str:
     boards' terms of service prohibit automated applications, and a
     submitted application can't be un-sent).
     """
-    if not RESUME_FILE.exists():
+    resume_file = _resume_file(profile_id)
+    if not resume_file.exists():
         return "Error: resume.txt not found. Paste your resume text into it first."
 
-    resume_text = RESUME_FILE.read_text(encoding="utf-8").strip()
+    resume_text = resume_file.read_text(encoding="utf-8").strip()
     if not resume_text:
         return "Error: resume.txt is empty. Paste your resume text into it first."
 

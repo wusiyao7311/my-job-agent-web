@@ -126,6 +126,44 @@ header h1 { margin-bottom: 0.25rem; }
 }
 .theme-toggle:hover { border-color: var(--accent); color: var(--accent); opacity: 1; }
 
+.profile-switcher {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-wrap: wrap;
+}
+.profile-select {
+  background: var(--card);
+  color: var(--ink);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.35rem 0.5rem;
+  font-size: 0.85rem;
+  font-family: inherit;
+  max-width: 10rem;
+}
+.profile-name-input {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.35rem 0.5rem;
+  font-size: 0.85rem;
+  width: 8rem;
+}
+.profile-add-button,
+.profile-add-confirm,
+.profile-add-cancel {
+  background: transparent;
+  color: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.35rem 0.6rem;
+  font-size: 0.82rem;
+  align-self: auto;
+}
+.profile-add-button:hover,
+.profile-add-confirm:hover { border-color: var(--accent); color: var(--accent); }
+.profile-add-cancel:hover { border-color: var(--danger); color: var(--danger); }
+
 .empty-state {
   color: var(--muted);
   background: var(--card);

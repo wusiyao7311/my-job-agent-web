@@ -23,7 +23,9 @@ from tools import (
     _load_applications,
     _rank_jobs_llm_data,
     _rank_jobs_rules_data,
+    create_profile,
     draft_cover_letter,
+    list_profiles,
     read_resume_text,
     read_rules_text,
     save_cover_letter,
@@ -48,7 +50,17 @@ app.add_middleware(
 # Models
 # ---------------------------------------------------------------------------
 
+class ProfileOut(BaseModel):
+    id: str
+    name: str
+
+
+class CreateProfileRequest(BaseModel):
+    name: str
+
+
 class SearchRequest(BaseModel):
+    profile_id: str
     query: str
     method: Literal["rules", "llm"] = "rules"
     limit: int = 30
@@ -81,6 +93,7 @@ class SearchResponse(BaseModel):
 
 
 class TrackRequest(BaseModel):
+    profile_id: str
     company: str
     job_title: str
     url: str = ""
@@ -88,6 +101,7 @@ class TrackRequest(BaseModel):
 
 
 class CoverLetterRequest(BaseModel):
+    profile_id: str
     job_title: str
     company: str
     description: str
@@ -99,6 +113,7 @@ class CoverLetterResponse(BaseModel):
 
 
 class SaveCoverLetterRequest(BaseModel):
+    profile_id: str
     company: str
     job_title: str
     url: str = ""
@@ -106,6 +121,7 @@ class SaveCoverLetterRequest(BaseModel):
 
 
 class UpdateStatusRequest(BaseModel):
+    profile_id: str
     company: str
     job_title: str
     url: str = ""
@@ -133,7 +149,25 @@ class ResumeRulesText(BaseModel):
 
 
 class TextBody(BaseModel):
+    profile_id: str
     text: str
+
+
+# ---------------------------------------------------------------------------
+# Profiles
+# ---------------------------------------------------------------------------
+
+@app.get("/api/profiles", response_model=list[ProfileOut])
+def get_profiles() -> list[ProfileOut]:
+    return [ProfileOut(**profile) for profile in list_profiles()]
+
+
+@app.post("/api/profiles", response_model=ProfileOut)
+def add_profile(req: CreateProfileRequest) -> ProfileOut:
+    try:
+        return ProfileOut(**create_profile(req.name))
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error))
 
 
 # ---------------------------------------------------------------------------
@@ -150,7 +184,7 @@ def search(req: SearchRequest) -> SearchResponse:
     # any number of postings. LLM ranking pays per posting in the prompt,
     # so it's capped here regardless of what the client sends.
     limit = min(req.limit, MAX_LLM_LIMIT) if req.method == "llm" else req.limit
-    result = data_fn(req.query, limit, req.min_score)
+    result = data_fn(req.profile_id, req.query, limit, req.min_score)
 
     if "error" in result:
         return SearchResponse(method=req.method, jobs=[], error=result["error"])
@@ -159,7 +193,7 @@ def search(req: SearchRequest) -> SearchResponse:
     # any status), it belongs on its own list page, not back in a later
     # search's results. Keyed by URL, same identity rule as everywhere
     # else in this project.
-    marked_urls = {a["url"] for a in _load_applications() if a.get("url")}
+    marked_urls = {a["url"] for a in _load_applications(req.profile_id) if a.get("url")}
     jobs = [job for job in result["qualified"] if job.get("url") not in marked_urls]
 
     return SearchResponse(
@@ -176,7 +210,7 @@ def cover_letter(req: CoverLetterRequest) -> CoverLetterResponse:
     Drafts a cover letter for the user to review -- see draft_cover_letter's
     own docstring for why this never sends or submits anything itself.
     """
-    result = draft_cover_letter(req.job_title, req.company, req.description)
+    result = draft_cover_letter(req.job_title, req.company, req.description, profile_id=req.profile_id)
     if result.startswith("Error:"):
         return CoverLetterResponse(letter="", error=result)
     return CoverLetterResponse(letter=result)
@@ -185,7 +219,7 @@ def cover_letter(req: CoverLetterRequest) -> CoverLetterResponse:
 @app.post("/api/tracked/cover-letter", response_model=OutcomeResponse)
 def save_tracked_cover_letter(req: SaveCoverLetterRequest) -> OutcomeResponse:
     """Persist a drafted letter onto its tracked entry so it's still there next visit."""
-    outcome = save_cover_letter(req.company, req.job_title, req.url, req.letter)
+    outcome = save_cover_letter(req.company, req.job_title, req.url, req.letter, profile_id=req.profile_id)
     if outcome.startswith("Error:"):
         raise HTTPException(status_code=404, detail=outcome)
     return OutcomeResponse(message=outcome)
@@ -203,6 +237,7 @@ def _add(req: TrackRequest, status: str) -> OutcomeResponse:
         status=status,
         url=req.url,
         description=req.description,
+        profile_id=req.profile_id,
     )
     return OutcomeResponse(message=outcome)
 
@@ -225,7 +260,12 @@ def dismiss(req: TrackRequest) -> OutcomeResponse:
 @app.post("/api/tracked/update", response_model=OutcomeResponse)
 def update_status(req: UpdateStatusRequest) -> OutcomeResponse:
     outcome = track_application(
-        action="update", company=req.company, job_title=req.job_title, status=req.status, url=req.url
+        action="update",
+        company=req.company,
+        job_title=req.job_title,
+        status=req.status,
+        url=req.url,
+        profile_id=req.profile_id,
     )
     return OutcomeResponse(message=outcome)
 
@@ -234,9 +274,12 @@ def update_status(req: UpdateStatusRequest) -> OutcomeResponse:
 # Lists
 # ---------------------------------------------------------------------------
 
-def _split_applications():
-    """Split the tracker file into (tracked, waitlisted, dismissed) by status."""
-    applications = _load_applications()
+def _split_applications(profile_id: str):
+    """Split this profile's tracker file into (tracked, waitlisted, dismissed)
+    by status, each ordered most-recently-added first."""
+    applications = sorted(
+        _load_applications(profile_id), key=lambda a: a.get("date_added", ""), reverse=True
+    )
     waitlisted = [a for a in applications if a.get("status") == "waitlist"]
     dismissed = [a for a in applications if a.get("status") == "not_interested"]
     tracked = [a for a in applications if a.get("status") not in ("waitlist", "not_interested")]
@@ -244,26 +287,26 @@ def _split_applications():
 
 
 @app.get("/api/tracked", response_model=list[ApplicationOut])
-def list_tracked() -> list[ApplicationOut]:
-    tracked, _waitlisted, _dismissed = _split_applications()
+def list_tracked(profile_id: str) -> list[ApplicationOut]:
+    tracked, _waitlisted, _dismissed = _split_applications(profile_id)
     return [ApplicationOut(**a) for a in tracked]
 
 
 @app.get("/api/waitlisted", response_model=list[ApplicationOut])
-def list_waitlisted() -> list[ApplicationOut]:
-    _tracked, waitlisted, _dismissed = _split_applications()
+def list_waitlisted(profile_id: str) -> list[ApplicationOut]:
+    _tracked, waitlisted, _dismissed = _split_applications(profile_id)
     return [ApplicationOut(**a) for a in waitlisted]
 
 
 @app.get("/api/not-interested", response_model=list[ApplicationOut])
-def list_not_interested() -> list[ApplicationOut]:
-    _tracked, _waitlisted, dismissed = _split_applications()
+def list_not_interested(profile_id: str) -> list[ApplicationOut]:
+    _tracked, _waitlisted, dismissed = _split_applications(profile_id)
     return [ApplicationOut(**a) for a in dismissed]
 
 
 @app.get("/api/nav-counts")
-def nav_counts() -> dict:
-    tracked, waitlisted, dismissed = _split_applications()
+def nav_counts(profile_id: str) -> dict:
+    tracked, waitlisted, dismissed = _split_applications(profile_id)
     return {"tracked": len(tracked), "waitlisted": len(waitlisted), "dismissed": len(dismissed)}
 
 
@@ -272,17 +315,19 @@ def nav_counts() -> dict:
 # ---------------------------------------------------------------------------
 
 @app.get("/api/settings", response_model=ResumeRulesText)
-def get_settings() -> ResumeRulesText:
-    return ResumeRulesText(resume_text=read_resume_text(), rules_text=read_rules_text())
+def get_settings(profile_id: str) -> ResumeRulesText:
+    return ResumeRulesText(
+        resume_text=read_resume_text(profile_id=profile_id), rules_text=read_rules_text(profile_id=profile_id)
+    )
 
 
 @app.post("/api/settings/resume", response_model=OutcomeResponse)
 def save_resume(body: TextBody) -> OutcomeResponse:
-    write_resume_text(body.text)
+    write_resume_text(profile_id=body.profile_id, text=body.text)
     return OutcomeResponse(message="Resume saved.")
 
 
 @app.post("/api/settings/rules", response_model=OutcomeResponse)
 def save_rules(body: TextBody) -> OutcomeResponse:
-    write_rules_text(body.text)
+    write_rules_text(profile_id=body.profile_id, text=body.text)
     return OutcomeResponse(message="Rules saved.")

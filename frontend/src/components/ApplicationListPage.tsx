@@ -4,12 +4,13 @@ import { ApplicationCard } from "./ApplicationCard";
 import { Flash } from "./Flash";
 import { Pagination } from "./Pagination";
 import { usePagination } from "../hooks/usePagination";
+import { useProfile } from "../context/ProfileContext";
 
 interface Props {
   title: string;
   subtitle: string;
   emptyMessage: string;
-  fetchApplications: () => Promise<Application[]>;
+  fetchApplications: (profileId: string) => Promise<Application[]>;
   showCoverLetter?: boolean;
 }
 
@@ -20,17 +21,19 @@ export function ApplicationListPage({
   fetchApplications,
   showCoverLetter = false,
 }: Props) {
+  const { activeProfileId } = useProfile();
   const [applications, setApplications] = useState<Application[] | null>(null);
   const [flash, setFlash] = useState<string | null>(null);
   const { pageItems, page, totalPages, canPrev, canNext, setPage } = usePagination(applications);
 
   function reload() {
-    fetchApplications()
+    if (!activeProfileId) return;
+    fetchApplications(activeProfileId)
       .then(setApplications)
       .catch((error) => setFlash(error instanceof Error ? error.message : "Failed to load."));
   }
 
-  useEffect(reload, [fetchApplications]);
+  useEffect(reload, [fetchApplications, activeProfileId]);
 
   return (
     <>

@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { search } from "../api/client";
 import type { RankMethod } from "../types";
 import { JobCard } from "../components/JobCard";
@@ -6,19 +6,34 @@ import { Flash } from "../components/Flash";
 import { Pagination } from "../components/Pagination";
 import { usePagination } from "../hooks/usePagination";
 import { useSearchState } from "../context/SearchContext";
+import { useProfile } from "../context/ProfileContext";
 
 export function SearchPage() {
   // Form + results live in SearchContext, not local state, so they
   // survive navigating to another page and back (React Router unmounts
   // this component on route change, which would otherwise reset it).
   const { query, method, limit, minScore, jobs, resultMethod, setState } = useSearchState();
+  const { activeProfileId } = useProfile();
 
   const [flash, setFlash] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const { pageItems, page, totalPages, canPrev, canNext, setPage } = usePagination(jobs);
 
+  // Results were ranked against whichever profile's resume/rules was
+  // active when the search ran -- stale once you switch profiles, since
+  // they'd otherwise look like a match against the new profile too.
+  useEffect(() => {
+    setState({ jobs: null });
+    setFlash(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeProfileId]);
+
   async function handleSubmit(event: FormEvent) {
     event.preventDefault();
+    if (!activeProfileId) {
+      setFlash("No profile selected yet.");
+      return;
+    }
     if (!query.trim()) {
       setFlash("Enter a search query first.");
       setState({ jobs: null });
@@ -28,7 +43,7 @@ export function SearchPage() {
     setLoading(true);
     setFlash(null);
     try {
-      const response = await search(query, method, limit, minScore);
+      const response = await search(activeProfileId, query, method, limit, minScore);
       if (response.error) {
         setFlash(response.error);
         setState({ jobs: null });
@@ -122,7 +137,7 @@ export function SearchPage() {
           </p>
         )}
 
-        <button type="submit" disabled={loading}>
+        <button type="submit" disabled={loading || !activeProfileId}>
           {loading ? "Searching…" : "Search & Rank"}
         </button>
       </form>
